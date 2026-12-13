@@ -62,6 +62,10 @@ V2_FILE = {
 }
 V2_NAME = {"idle": "idle", "working": "working", "done": "happy", "ask": "asking"}  # file names in transitions
 V2_FRAME_MS = 28            # 36 fps; the source clips run at 12 fps, so a loop keeps the original speed
+# sprite pack (made by comfy-pet-animator): a folder with pack.json, used first when present.
+# ROTOM_PACK can point to another folder.
+PACK_DIR = Path(os.environ.get("ROTOM_PACK", str(ROOT / "pack")))
+PACK_STATES = ("idle", "working", "done", "ask")
 
 KEY = "#010101"          # colour made transparent on the window
 BUBBLE_H = 96            # space above the sprite for the speech bubble
@@ -242,6 +246,32 @@ def tops_of(frames: list[Image.Image]) -> list[int]:
         box = f.getchannel("A").getbbox()
         tops.append(box[1] if box else 0)
     return tops
+
+
+def load_pack():
+    """Return (loops, transitions, frame_ms, options) from PACK_DIR/pack.json, or None.
+
+    pack.json: {"frame_ms", "states": {state: file}, "transitions": {"a>b": file},
+    optional "pet": {"tint_done", "screen_x", "screen_y_below_head"}}. Files can be
+    animated WebP (full alpha) or GIF.
+    """
+    manifest_path = PACK_DIR / "pack.json"
+    if not manifest_path.exists():
+        return None
+    try:
+        m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not all(st in m["states"] for st in PACK_STATES):
+            raise ValueError(f"pack.json needs the states {', '.join(PACK_STATES)}")
+        loops = {st: pil_frames(PACK_DIR / m["states"][st]) for st in PACK_STATES}
+        transitions = {}
+        for key, name in m.get("transitions", {}).items():
+            a, b = key.split(">")
+            if a in loops and b in loops and (PACK_DIR / name).exists():
+                transitions[(a, b)] = pil_frames(PACK_DIR / name)
+        return loops, transitions, int(m.get("frame_ms", 62)), m.get("pet", {})
+    except Exception as e:  # a broken pack falls back to the built-in sprites
+        log_error(f"sprite pack ignored: {e!r}")
+        return None
 
 
 def load_sprite_sets():
@@ -557,7 +587,14 @@ class Rotom:
         self.root.attributes("-transparentcolor", KEY)   # transparent areas show through
         self.root.configure(bg=KEY)
 
-        loops, transitions, self.frame_ms = load_sprite_sets()
+        pack = load_pack()
+        if pack:
+            loops, transitions, self.frame_ms, opts = pack
+        else:
+            (loops, transitions, self.frame_ms), opts = load_sprite_sets(), {}
+        self.yellow_states = YELLOW_STATES if opts.get("tint_done", True) else set()
+        self.screen_x = opts.get("screen_x", SCREEN_X)
+        self.screen_y = opts.get("screen_y_below_head", SCREEN_Y_BELOW_HEAD)
         # a clip is (Tk images, head top row per frame). Yellow states have a second,
         # tinted clip; it is used only while the background task count is 0 or unknown.
         self.clips = {}
@@ -566,13 +603,13 @@ class Rotom:
             if not frames:
                 raise SystemExit(f"No frames found for state {state}")
             self.clips[state] = self._make_clip(frames)
-            if state in YELLOW_STATES:
+            if state in self.yellow_states:
                 self.clips_yellow[state] = self._make_clip([yellow_of(f) for f in frames])
         self.trans_clips = {}
         self.trans_yellow = {}
         for (a, b), frames in transitions.items():
             self.trans_clips[(a, b)] = self._make_clip(frames)
-            if a in YELLOW_STATES or b in YELLOW_STATES:
+            if a in self.yellow_states or b in self.yellow_states:
                 self.trans_yellow[(a, b)] = self._make_clip(blend_yellow(frames, a, b))
         self.shown = "idle"       # state whose loop is on screen
         self.trans = None         # (transition clip, target state) while one plays
@@ -598,7 +635,7 @@ class Rotom:
                                                    image=self.blank_photo)
         self.bubble_item = self.canvas.create_image(0, 0, anchor="nw", state="hidden")
         self.count_item = self.canvas.create_text(
-            SCREEN_X, BUBBLE_H, text="?", anchor="center",
+            self.screen_x, BUBBLE_H, text="?", anchor="center",
             font=("Segoe UI", 16, "bold"), fill="#14213d", state="hidden")
         self.progress_item = self.canvas.create_image(
             (self.w - PROGRESS_W) // 2, BUBBLE_H + PROGRESS_Y, anchor="nw", state="hidden")
@@ -622,8 +659,7 @@ class Rotom:
         self.root.bind("<Escape>", lambda e: self.request_close())
 
         # PIL copies of the idle frames, used to compose the Poke Ball animation
-        self.pil_idle = [f.convert("RGBA")
-                         for f in ImageSequence.Iterator(Image.open(SPRITE_DIR / SPRITES["idle"]))]
+        self.pil_idle = [f.convert("RGBA") for f in loops["idle"]]
         self.mode = "normal"       # "intro" | "normal" | "outro"
         self.anim_t = 0
         self._anim_running = False
@@ -930,7 +966,7 @@ class Rotom:
         # move the bubble and the number with Rotom's head in this frame
         head_top = tops[index]
         self.canvas.coords(self.bubble_item, 0, head_top - 3)   # tail tip 3 px above the head
-        self.canvas.coords(self.count_item, SCREEN_X, BUBBLE_H + head_top + SCREEN_Y_BELOW_HEAD)
+        self.canvas.coords(self.count_item, self.screen_x, BUBBLE_H + head_top + self.screen_y)
         count_text = "?" if self.task_count is None else str(self.task_count)
         if count_text != self._count_text:      # redraw only when the number changes
             self._count_text = count_text
