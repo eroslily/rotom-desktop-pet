@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+state.json
+pos.json
+pet.log
+close.request
+*.bak*
+# Sprites: cada uno pone los suyos (ver README)
+*.gif
+*.webm
+*.png
+prototype_v2/out/
+prototype_v2/work/

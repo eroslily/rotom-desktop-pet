@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "python \"~/.claude/rotom/rotom_event.py\" working" }] }],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "python \"~/.claude/rotom/rotom_event.py\" done" }] }],
+    "Notification":     [{ "hooks": [{ "type": "command", "command": "python \"~/.claude/rotom/rotom_event.py\" ask" }] }],
+    "PreToolUse":       [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "python \"~/.claude/rotom/rotom_event.py\" ask" }] }],
+    "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "python \"~/.claude/rotom/rotom_event.py\" update" }] }],
+    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "pythonw \"~/.claude/rotom/rotom_ensure.pyw\"" }] }]
+  }
+}
