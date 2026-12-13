@@ -73,6 +73,11 @@ Start-Process -FilePath 'pythonw.exe' -ArgumentList "`"$env:USERPROFILE/.claude/
   comprobaciones sin `claude.exe`, la mascota se despide con la Poké Ball.
 - **Número de tareas**: procesos hijos de `claude.exe` menos los servidores MCP. Es una estimación
   (incluye las consolas que Claude deja abiertas).
+- **Transparencia real**: en Windows la ventana es *layered* con alfa por píxel
+  (`UpdateLayeredWindow`): sprite, bocadillo, número y barra se componen con Pillow, así los bordes
+  suaves se funden con el escritorio y los clics atraviesan las zonas transparentes. Si no se puede
+  (o con `ROTOM_LAYERED=0`) usa el modo antiguo de color clave `#010101`, en el que los bordes
+  semitransparentes salen oscuros.
 - Errores en `pet.log` (con `pythonw` no hay consola). Cerrar desde fuera: crear `close.request`.
 
 ## Barra de progreso
@@ -99,8 +104,8 @@ No se incluyen. La mascota lee, por este orden:
   `pack.json` con un bucle por estado (`idle`, `working`, `done`, `ask`), transiciones `a>b` y
   `frame_ms`. Admite WebP animado con transparencia suave. Lo genera
   [comfy-pet-animator](https://github.com/eroslily/comfy-pet-animator) con tu ComfyUI. Opciones en
-  `"pet"`: `tint_done` (teñir de amarillo al terminar), `screen_x` y `screen_y_below_head` (dónde va
-  el número de tareas). Si el paquete está roto se anota en `pet.log` y se usan los de abajo.
+  `"pet"`: `tint_done` (teñir de amarillo al terminar), `show_count` (enseñar el número de tareas),
+  `screen_x` y `screen_y_below_head` (dónde va ese número). Si el paquete está roto se anota en `pet.log` y se usan los de abajo.
 - `~/Pictures/Rotom/rotom_idle.gif`, `rotom_working.gif`, `rotom_happy.gif`, `rotom_asking.gif`
   (256×256, fondo transparente). Los de la versión 1.
 - `prototype_v2/out/rotom_<idle|working|happy|asking>_v2.gif` y `prototype_v2/out/transitions/<a>_to_<b>.gif`:

@@ -539,15 +539,211 @@ def read_progress(session_id: str | None):
     return None if best is None else best[1:]
 
 
-def photo_with_alpha(img: Image.Image, alpha: float) -> tk.PhotoImage:
+def with_alpha(img: Image.Image, alpha: float) -> Image.Image:
+    """The image with its opacity multiplied by alpha."""
+    if alpha >= 1.0:
+        return img
     faded = img.copy()
-    if alpha < 1.0:
-        a = faded.getchannel("A").point(lambda v: int(v * alpha))
-        faded.putalpha(a)
+    faded.putalpha(faded.getchannel("A").point(lambda v: int(v * alpha)))
+    return faded
+
+
+def tk_photo(img: Image.Image) -> tk.PhotoImage:
     buf = io.BytesIO()
-    faded.save(buf, format="PNG")
+    img.save(buf, format="PNG")
     data = base64.b64encode(buf.getvalue()).decode("ascii")
     return tk.PhotoImage(data=data, format="png")
+
+
+# ----- drawing surfaces -----
+# The pet draws through a small canvas-like surface that takes PIL images:
+#   LayeredSurface: a Windows layered window with per-pixel alpha, so soft edges blend
+#                   into the desktop (no outline from a colour key);
+#   KeyedSurface:   the Tk canvas with a colour key (#010101), used when the layered
+#                   window is not available or ROTOM_LAYERED=0.
+
+class KeyedSurface:
+    def __init__(self, root: tk.Tk, w: int, h: int):
+        root.attributes("-transparentcolor", KEY)   # transparent areas show through
+        root.configure(bg=KEY)
+        self.canvas = tk.Canvas(root, width=w, height=h, bg=KEY, highlightthickness=0, bd=0)
+        self.canvas.pack()
+        self.cache: dict[int, tuple[Image.Image, tk.PhotoImage]] = {}   # prepared clip frames
+        self.live: dict[int, tk.PhotoImage] = {}    # keeps the Tk image of each item alive
+
+    def prepare(self, frames: list[Image.Image]) -> None:
+        """Convert clip frames to Tk images once, at start-up."""
+        for f in frames:
+            self.cache.setdefault(id(f), (f, tk_photo(f)))
+
+    def _photo(self, img: Image.Image) -> tk.PhotoImage:
+        hit = self.cache.get(id(img))
+        return hit[1] if hit and hit[0] is img else tk_photo(img)
+
+    def create_image(self, x, y, image=None, state="normal") -> int:
+        item = self.canvas.create_image(x, y, anchor="nw", state=state)
+        if image is not None:
+            self.itemconfigure(item, image=image)
+        return item
+
+    def create_text(self, x, y, text="", font=None, fill="#000000", state="normal") -> int:
+        return self.canvas.create_text(x, y, text=text, anchor="center", font=font, fill=fill, state=state)
+
+    def itemconfigure(self, item: int, **kw) -> None:
+        if kw.get("image") is not None:
+            self.live[item] = kw["image"] = self._photo(kw["image"])
+        self.canvas.itemconfigure(item, **kw)
+
+    def coords(self, item: int, x, y) -> None:
+        self.canvas.coords(item, x, y)
+
+
+class LayeredSurface:
+    """Composes the items with PIL and shows them with UpdateLayeredWindow."""
+
+    def __init__(self, root: tk.Tk, w: int, h: int):
+        import ctypes.wintypes as wt
+        self.root, self.w, self.h = root, w, h
+        self.items: dict[int, dict] = {}
+        self._next = 1
+        self._dirty = False
+        self.fonts: dict = {}
+        u32, g32 = ctypes.windll.user32, ctypes.windll.gdi32
+        vp = ctypes.c_void_p
+        u32.GetParent.restype = vp
+        u32.GetParent.argtypes = [vp]
+        u32.GetDC.restype = vp
+        u32.GetDC.argtypes = [vp]
+        g32.CreateCompatibleDC.restype = vp
+        g32.CreateCompatibleDC.argtypes = [vp]
+        g32.CreateDIBSection.restype = vp
+        g32.CreateDIBSection.argtypes = [vp, vp, wt.UINT, ctypes.POINTER(vp), vp, wt.DWORD]
+        g32.SelectObject.restype = vp
+        g32.SelectObject.argtypes = [vp, vp]
+        u32.UpdateLayeredWindow.argtypes = [vp, vp, vp, vp, vp, vp, wt.DWORD, vp, wt.DWORD]
+        get_ex = getattr(u32, "GetWindowLongPtrW", u32.GetWindowLongW)
+        set_ex = getattr(u32, "SetWindowLongPtrW", u32.SetWindowLongW)
+        get_ex.restype = ctypes.c_ssize_t
+        get_ex.argtypes = [vp, ctypes.c_int]
+        set_ex.restype = ctypes.c_ssize_t
+        set_ex.argtypes = [vp, ctypes.c_int, ctypes.c_ssize_t]
+
+        root.update_idletasks()
+        self.hwnd = u32.GetParent(root.winfo_id()) or root.winfo_id()
+        GWL_EXSTYLE, WS_EX_LAYERED = -20, 0x00080000
+        set_ex(self.hwnd, GWL_EXSTYLE, get_ex(self.hwnd, GWL_EXSTYLE) | WS_EX_LAYERED)
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG),
+                        ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
+                        ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", wt.LONG),
+                        ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD), ("biClrImportant", wt.DWORD)]
+
+        class BLENDFUNCTION(ctypes.Structure):
+            _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                        ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
+
+        bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+        self.screen_dc = u32.GetDC(None)
+        self.mem_dc = g32.CreateCompatibleDC(self.screen_dc)
+        self.bits = vp()
+        self.bitmap = g32.CreateDIBSection(self.mem_dc, ctypes.byref(bmi), 0, ctypes.byref(self.bits), None, 0)
+        if not self.bitmap or not self.bits:
+            raise OSError("CreateDIBSection failed")
+        g32.SelectObject(self.mem_dc, self.bitmap)
+        self.size = wt.SIZE(w, h)
+        self.origin = wt.POINT(0, 0)
+        self.blend = BLENDFUNCTION(0, 0, 255, 1)        # AC_SRC_OVER, per-pixel alpha
+        self.u32, self.g32 = u32, g32
+        self._push(Image.new("RGBA", (w, h), (0, 0, 0, 0)))   # fails here if not supported
+
+    def prepare(self, frames) -> None:
+        pass                                            # PIL images are used as they are
+
+    def _new(self, **item) -> int:
+        n = self._next
+        self._next += 1
+        self.items[n] = item
+        self._invalidate()
+        return n
+
+    def create_image(self, x, y, image=None, state="normal") -> int:
+        return self._new(kind="image", x=x, y=y, image=image, state=state)
+
+    def create_text(self, x, y, text="", font=None, fill="#000000", state="normal") -> int:
+        return self._new(kind="text", x=x, y=y, text=text, font=font, fill=fill, state=state)
+
+    def itemconfigure(self, item: int, **kw) -> None:
+        self.items[item].update(kw)
+        self._invalidate()
+
+    def coords(self, item: int, x, y) -> None:
+        it = self.items[item]
+        if (it["x"], it["y"]) != (x, y):
+            it["x"], it["y"] = x, y
+            self._invalidate()
+
+    def _invalidate(self) -> None:
+        if not self._dirty:
+            self._dirty = True
+            self.root.after_idle(self._redraw)
+
+    def _font(self, spec):
+        if spec not in self.fonts:
+            family, size, *style = spec
+            bold = "bold" in style
+            names = (["segoeuib.ttf", "arialbd.ttf"] if bold else ["segoeui.ttf", "arial.ttf"])
+            font = None
+            for name in names:
+                try:
+                    font = ImageFont.truetype(name, round(size * 96 / 72))   # points -> px at 96 dpi
+                    break
+                except OSError:
+                    pass
+            self.fonts[spec] = font or ImageFont.load_default()
+        return self.fonts[spec]
+
+    def _redraw(self) -> None:
+        self._dirty = False
+        frame = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
+        for it in self.items.values():
+            if it["state"] == "hidden":
+                continue
+            if it["kind"] == "image" and it["image"] is not None:
+                src = it["image"] if it["image"].mode == "RGBA" else it["image"].convert("RGBA")
+                x, y = round(it["x"]), round(it["y"])
+                l, t = max(0, -x), max(0, -y)
+                r, b = min(src.width, self.w - x), min(src.height, self.h - y)
+                if r > l and b > t:
+                    part = src if (l, t, r, b) == (0, 0, src.width, src.height) else src.crop((l, t, r, b))
+                    frame.alpha_composite(part, (x + l, y + t))
+            elif it["kind"] == "text" and it["text"]:
+                ImageDraw.Draw(frame).text((it["x"], it["y"]), it["text"], font=self._font(it["font"]),
+                                           fill=it["fill"], anchor="mm")
+        try:
+            self._push(frame)
+        except Exception:
+            log_error(traceback.format_exc())
+
+    def _push(self, frame: Image.Image) -> None:
+        r, g, b, a = frame.convert("RGBa").split()        # Windows wants premultiplied BGRA
+        data = Image.merge("RGBA", (b, g, r, a)).tobytes()
+        self.g32.GdiFlush()
+        ctypes.memmove(self.bits, data, len(data))
+        ok = self.u32.UpdateLayeredWindow(self.hwnd, self.screen_dc, None, ctypes.byref(self.size),
+                                          self.mem_dc, ctypes.byref(self.origin), 0,
+                                          ctypes.byref(self.blend), 2)    # ULW_ALPHA
+        if not ok:
+            raise OSError(f"UpdateLayeredWindow failed ({ctypes.GetLastError()})")
+
+
+def make_surface(root: tk.Tk, w: int, h: int):
+    if sys.platform == "win32" and os.environ.get("ROTOM_LAYERED", "1") != "0":
+        try:
+            return LayeredSurface(root, w, h)
+        except Exception:
+            log_error("layered window not available, using the colour key:\n" + traceback.format_exc())
+    return KeyedSurface(root, w, h)
 
 
 def yellow_of(img: Image.Image) -> Image.Image:
@@ -584,8 +780,6 @@ class Rotom:
         self.root.title("Rotom")
         self.root.overrideredirect(True)                 # no title bar
         self.root.attributes("-topmost", True)           # stays above other apps
-        self.root.attributes("-transparentcolor", KEY)   # transparent areas show through
-        self.root.configure(bg=KEY)
 
         pack = load_pack()
         if pack:
@@ -595,7 +789,8 @@ class Rotom:
         self.yellow_states = YELLOW_STATES if opts.get("tint_done", True) else set()
         self.screen_x = opts.get("screen_x", SCREEN_X)
         self.screen_y = opts.get("screen_y_below_head", SCREEN_Y_BELOW_HEAD)
-        # a clip is (Tk images, head top row per frame). Yellow states have a second,
+        self.show_count = bool(opts.get("show_count", True))   # task number on the sprite
+        # a clip is (frames, head top row per frame). Yellow states have a second,
         # tinted clip; it is used only while the background task count is 0 or unknown.
         self.clips = {}
         self.clips_yellow = {}
@@ -614,8 +809,8 @@ class Rotom:
         self.shown = "idle"       # state whose loop is on screen
         self.trans = None         # (transition clip, target state) while one plays
         self.trans_index = 0
-        self.w = self.clips["idle"][0][0].width()
-        self.h = self.clips["idle"][0][0].height()
+        self.w = self.clips["idle"][0][0].width
+        self.h = self.clips["idle"][0][0].height
         total_h = BUBBLE_H + self.h
 
         pos = load_json(POS, None)
@@ -626,19 +821,19 @@ class Rotom:
             y = self.root.winfo_screenheight() - total_h - 90
         self.root.geometry(f"{self.w}x{total_h}+{x}+{y}")
 
-        self.canvas = tk.Canvas(self.root, width=self.w, height=total_h, bg=KEY,
-                                highlightthickness=0, bd=0)
-        self.canvas.pack()
+        self.canvas = make_surface(self.root, self.w, total_h)
+        for clip in [*self.clips.values(), *self.clips_yellow.values(),
+                     *self.trans_clips.values(), *self.trans_yellow.values()]:
+            self.canvas.prepare(clip[0])
         # start with a transparent frame so Rotom never shows before the Poke Ball intro
-        self.blank_photo = tk.PhotoImage(width=self.w, height=self.h)
-        self.image_item = self.canvas.create_image(0, BUBBLE_H, anchor="nw",
-                                                   image=self.blank_photo)
-        self.bubble_item = self.canvas.create_image(0, 0, anchor="nw", state="hidden")
+        self.blank_photo = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
+        self.image_item = self.canvas.create_image(0, BUBBLE_H, image=self.blank_photo)
+        self.bubble_item = self.canvas.create_image(0, 0, state="hidden")
         self.count_item = self.canvas.create_text(
-            self.screen_x, BUBBLE_H, text="?", anchor="center",
+            self.screen_x, BUBBLE_H, text="?",
             font=("Segoe UI", 16, "bold"), fill="#14213d", state="hidden")
         self.progress_item = self.canvas.create_image(
-            (self.w - PROGRESS_W) // 2, BUBBLE_H + PROGRESS_Y, anchor="nw", state="hidden")
+            (self.w - PROGRESS_W) // 2, BUBBLE_H + PROGRESS_Y, state="hidden")
         self.progress_font = progress_font()
         self.progress_key = None      # (pct, text, done) last drawn, or None when hidden
         self.progress_photo = None
@@ -652,10 +847,10 @@ class Rotom:
         self.bubble_photo = None     # keeps the Tk image alive
         self.bubble_alpha = None     # alpha last drawn
 
-        self.canvas.bind("<ButtonPress-1>", self.on_press)
-        self.canvas.bind("<B1-Motion>", self.on_drag)
-        self.canvas.bind("<ButtonRelease-1>", self.on_release)
-        self.canvas.bind("<Button-3>", lambda e: self.request_close())
+        self.root.bind("<ButtonPress-1>", self.on_press)
+        self.root.bind("<B1-Motion>", self.on_drag)
+        self.root.bind("<ButtonRelease-1>", self.on_release)
+        self.root.bind("<Button-3>", lambda e: self.request_close())
         self.root.bind("<Escape>", lambda e: self.request_close())
 
         # PIL copies of the idle frames, used to compose the Poke Ball animation
@@ -722,7 +917,8 @@ class Rotom:
     def _set_overlays(self, visible: bool) -> None:
         """Hide the bubble and number while the ball is on screen."""
         if visible:
-            self.canvas.itemconfigure(self.count_item, state="normal")
+            if self.show_count:
+                self.canvas.itemconfigure(self.count_item, state="normal")
             if self.progress_key is not None:
                 self.canvas.itemconfigure(self.progress_item, state="normal")
             if self.dialog_visible:
@@ -753,7 +949,7 @@ class Rotom:
                 return
             frame = pokeball_frame(self.pil_idle[t % len(self.pil_idle)], **outro_state(t))
 
-        self.anim_photo = photo_with_alpha(frame, 1.0)
+        self.anim_photo = frame
         self.canvas.itemconfigure(self.image_item, image=self.anim_photo)
         self._set_overlays(False)
         self.anim_t += 1
@@ -779,7 +975,7 @@ class Rotom:
         if alpha == self.bubble_alpha or self.bubble_base is None:
             return
         self.bubble_alpha = alpha
-        self.bubble_photo = photo_with_alpha(self.bubble_base, alpha)
+        self.bubble_photo = with_alpha(self.bubble_base, alpha)
         self.canvas.itemconfigure(self.bubble_item, image=self.bubble_photo)
 
     def fade_tick(self):
@@ -910,7 +1106,7 @@ class Rotom:
         if key is None:
             self.canvas.itemconfigure(self.progress_item, state="hidden")
             return
-        self.progress_photo = photo_with_alpha(render_progress(*key, font=self.progress_font), 1.0)
+        self.progress_photo = render_progress(*key, font=self.progress_font)
         self.canvas.itemconfigure(self.progress_item, image=self.progress_photo,
                                   state="normal" if self.mode == "normal" else "hidden")
 
@@ -944,7 +1140,7 @@ class Rotom:
             time.sleep(TASK_POLL_SECONDS)
 
     def _make_clip(self, frames: list[Image.Image]):
-        return ([photo_with_alpha(f, 1.0) for f in frames], tops_of(frames))
+        return (frames, tops_of(frames))
 
     def _yellow_allowed(self) -> bool:
         """Rotom is yellow only when no background tasks are running (count 0 or unknown)."""
