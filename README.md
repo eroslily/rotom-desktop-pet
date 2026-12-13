@@ -31,7 +31,7 @@ Todo es local: sin red, sin llamadas a modelos, **sin gastar tokens**.
   una copia.
 
 Controles: arrastrar para moverla (recuerda la posición) · clic en Rotom: siguiente sesión ·
-clic en el bocadillo: ocultarlo · clic derecho o Esc: cerrar.
+clic en el bocadillo: ocultarlo · clic derecho: menú para cambiar de mascota o cerrar · Esc: cerrar.
 
 ## Instalar
 
@@ -98,9 +98,21 @@ Sin el mod, la barra solo aparece con trabajos en segundo plano.
 
 ## Sprites
 
-No se incluyen. La mascota lee, por este orden:
+No se incluyen.
 
-- **Paquete de sprites** en `~/.claude/rotom/pack/` (o la carpeta de la variable `ROTOM_PACK`): un
+**Elegir mascota:** clic derecho sobre ella abre un menú con Rotom y cada paquete instalado en
+`~/.claude/rotom/packs/<nombre>/`; al elegir uno, la actual se mete en la Poké Ball y sale la
+nueva. La elección se guarda en `~/.claude/rotom/pet.json` y se mantiene al reiniciar. Para añadir
+una mascota, copia su carpeta `pack` ahí:
+
+```powershell
+Copy-Item -Recurse "ruta\a\output\nexo\pack" "$env:USERPROFILE\.claude\rotom\packs\nexo"
+```
+
+La mascota lee:
+
+- **Paquete de sprites** en `~/.claude/rotom/packs/<nombre>/`, o en la carpeta antigua
+  `~/.claude/rotom/pack/` (o la de la variable `ROTOM_PACK`, que manda al arrancar): un
   `pack.json` con un bucle por estado (`idle`, `working`, `done`, `ask`), transiciones `a>b` y
   `frame_ms`. Admite WebP animado con transparencia suave. Lo genera
   [comfy-pet-animator](https://github.com/eroslily/comfy-pet-animator) con tu ComfyUI. Opciones en

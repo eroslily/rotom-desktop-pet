@@ -62,9 +62,13 @@ V2_FILE = {
 }
 V2_NAME = {"idle": "idle", "working": "working", "done": "happy", "ask": "asking"}  # file names in transitions
 V2_FRAME_MS = 28            # 36 fps; the source clips run at 12 fps, so a loop keeps the original speed
-# sprite pack (made by comfy-pet-animator): a folder with pack.json, used first when present.
-# ROTOM_PACK can point to another folder.
+# sprite packs (made by comfy-pet-animator): folders with a pack.json. Each folder in
+# packs\ is a pet you can pick with a right-click; the choice is kept in pet.json.
+# The older single pack folder (pack\, or ROTOM_PACK) is offered too.
+PACKS_DIR = ROOT / "packs"
 PACK_DIR = Path(os.environ.get("ROTOM_PACK", str(ROOT / "pack")))
+CHOICE = ROOT / "pet.json"
+BUILTIN = "rotom"           # id of the built-in Rotom sprites
 PACK_STATES = ("idle", "working", "done", "ask")
 
 KEY = "#010101"          # colour made transparent on the window
@@ -248,30 +252,110 @@ def tops_of(frames: list[Image.Image]) -> list[int]:
     return tops
 
 
-def load_pack():
-    """Return (loops, transitions, frame_ms, options) from PACK_DIR/pack.json, or None.
+def pack_label(folder: Path) -> str:
+    """Menu name of a pack: its "name" in pack.json, else the folder name."""
+    name = load_json(folder / "pack.json", {}).get("name") or folder.name
+    return str(name)[:1].upper() + str(name)[1:]
+
+
+def pet_choices() -> dict[str, tuple[str, Path | None]]:
+    """Every pet that can be shown: id -> (menu label, pack folder or None for Rotom)."""
+    pets: dict[str, tuple[str, Path | None]] = {BUILTIN: ("Rotom", None)}
+    if PACKS_DIR.is_dir():
+        for d in sorted(PACKS_DIR.iterdir(), key=lambda p: p.name.lower()):
+            if (d / "pack.json").exists() and d.name != BUILTIN:
+                pets[d.name] = (pack_label(d), d)
+    if (PACK_DIR / "pack.json").exists():
+        pets["@pack"] = (pack_label(PACK_DIR), PACK_DIR)
+    return pets
+
+
+def initial_pet() -> str:
+    """Pet to show on start: ROTOM_PACK, else the saved choice, else the old pack folder, else Rotom."""
+    pets = pet_choices()
+    if os.environ.get("ROTOM_PACK") and "@pack" in pets:
+        return "@pack"
+    saved = load_json(CHOICE, {}).get("pet")
+    if saved in pets:
+        return saved
+    return "@pack" if "@pack" in pets else BUILTIN
+
+
+def load_pack(folder: Path):
+    """Return (loops, transitions, frame_ms, options) from folder/pack.json, or None.
 
     pack.json: {"frame_ms", "states": {state: file}, "transitions": {"a>b": file},
-    optional "pet": {"tint_done", "screen_x", "screen_y_below_head"}}. Files can be
-    animated WebP (full alpha) or GIF.
+    optional "pet": {"tint_done", "screen_x", "screen_y_below_head", "show_count"}}.
+    Files can be animated WebP (full alpha) or GIF.
     """
-    manifest_path = PACK_DIR / "pack.json"
+    manifest_path = folder / "pack.json"
     if not manifest_path.exists():
         return None
     try:
         m = json.loads(manifest_path.read_text(encoding="utf-8"))
         if not all(st in m["states"] for st in PACK_STATES):
             raise ValueError(f"pack.json needs the states {', '.join(PACK_STATES)}")
-        loops = {st: pil_frames(PACK_DIR / m["states"][st]) for st in PACK_STATES}
+        loops = {st: pil_frames(folder / m["states"][st]) for st in PACK_STATES}
         transitions = {}
         for key, name in m.get("transitions", {}).items():
             a, b = key.split(">")
-            if a in loops and b in loops and (PACK_DIR / name).exists():
-                transitions[(a, b)] = pil_frames(PACK_DIR / name)
+            if a in loops and b in loops and (folder / name).exists():
+                transitions[(a, b)] = pil_frames(folder / name)
         return loops, transitions, int(m.get("frame_ms", 62)), m.get("pet", {})
     except Exception as e:  # a broken pack falls back to the built-in sprites
-        log_error(f"sprite pack ignored: {e!r}")
+        log_error(f"sprite pack {folder} ignored: {e!r}")
         return None
+
+
+def fit_frames(frames: list[Image.Image], size: tuple[int, int]) -> list[Image.Image]:
+    """Scale frames to fit size (aspect kept, bottom centred), if they differ."""
+    if not frames or frames[0].size == size:
+        return frames
+    out = []
+    for f in frames:
+        img = ImageOps.contain(f, size)
+        canvas = Image.new("RGBA", size, (0, 0, 0, 0))
+        canvas.paste(img, ((size[0] - img.width) // 2, size[1] - img.height))
+        out.append(canvas)
+    return out
+
+
+def build_pet(pet_id: str, size: tuple[int, int] | None = None) -> dict:
+    """Load a pet's clips (PIL only, safe in a background thread).
+
+    Unknown or broken packs fall back to the built-in Rotom sprites.
+    """
+    folder = pet_choices().get(pet_id, (None, None))[1]
+    pack = load_pack(folder) if folder else None
+    if pack:
+        loops, transitions, frame_ms, opts = pack
+    else:
+        pet_id = BUILTIN
+        (loops, transitions, frame_ms), opts = load_sprite_sets(), {}
+    for state, frames in loops.items():
+        if not frames:
+            raise SystemExit(f"No frames found for state {state}")
+    if size:
+        loops = {st: fit_frames(fr, size) for st, fr in loops.items()}
+        transitions = {k: fit_frames(fr, size) for k, fr in transitions.items()}
+    yellow = YELLOW_STATES if opts.get("tint_done", True) else set()
+    clip = lambda frames: (frames, tops_of(frames))   # frames + head top row per frame
+    # yellow states have a second, tinted clip; it is used only while the
+    # background task count is 0 or unknown
+    return {
+        "id": pet_id,
+        "frame_ms": frame_ms,
+        "yellow_states": yellow,
+        "screen_x": opts.get("screen_x", SCREEN_X),
+        "screen_y": opts.get("screen_y_below_head", SCREEN_Y_BELOW_HEAD),
+        "show_count": bool(opts.get("show_count", True)),   # task number on the sprite
+        "clips": {st: clip(fr) for st, fr in loops.items()},
+        "clips_yellow": {st: clip([yellow_of(f) for f in fr]) for st, fr in loops.items() if st in yellow},
+        "trans_clips": {k: clip(fr) for k, fr in transitions.items()},
+        "trans_yellow": {(a, b): clip(blend_yellow(fr, a, b, yellow)) for (a, b), fr in transitions.items()
+                         if a in yellow or b in yellow},
+        "pil_idle": [f.convert("RGBA") for f in loops["idle"]],   # for the Poke Ball animation
+    }
 
 
 def load_sprite_sets():
@@ -571,8 +655,12 @@ class KeyedSurface:
         self.cache: dict[int, tuple[Image.Image, tk.PhotoImage]] = {}   # prepared clip frames
         self.live: dict[int, tk.PhotoImage] = {}    # keeps the Tk image of each item alive
 
+    def forget(self) -> None:
+        """Drop the prepared frames of the previous pet."""
+        self.cache.clear()
+
     def prepare(self, frames: list[Image.Image]) -> None:
-        """Convert clip frames to Tk images once, at start-up."""
+        """Convert clip frames to Tk images once, when a pet is loaded."""
         for f in frames:
             self.cache.setdefault(id(f), (f, tk_photo(f)))
 
@@ -656,6 +744,9 @@ class LayeredSurface:
         self.blend = BLENDFUNCTION(0, 0, 255, 1)        # AC_SRC_OVER, per-pixel alpha
         self.u32, self.g32 = u32, g32
         self._push(Image.new("RGBA", (w, h), (0, 0, 0, 0)))   # fails here if not supported
+
+    def forget(self) -> None:
+        pass
 
     def prepare(self, frames) -> None:
         pass                                            # PIL images are used as they are
@@ -759,13 +850,13 @@ def yellow_of(img: Image.Image) -> Image.Image:
     return tinted
 
 
-def blend_yellow(frames: list[Image.Image], a: str, b: str) -> list[Image.Image]:
+def blend_yellow(frames: list[Image.Image], a: str, b: str, yellow=YELLOW_STATES) -> list[Image.Image]:
     """Transition frames with the yellow tint ramped in or out.
 
     A transition that leaves a yellow state starts fully yellow and fades to the
     normal colours; one that enters a yellow state does the reverse.
     """
-    leaving = a in YELLOW_STATES
+    leaving = a in yellow
     n = len(frames)
     out = []
     for i, f in enumerate(frames):
@@ -781,36 +872,14 @@ class Rotom:
         self.root.overrideredirect(True)                 # no title bar
         self.root.attributes("-topmost", True)           # stays above other apps
 
-        pack = load_pack()
-        if pack:
-            loops, transitions, self.frame_ms, opts = pack
-        else:
-            (loops, transitions, self.frame_ms), opts = load_sprite_sets(), {}
-        self.yellow_states = YELLOW_STATES if opts.get("tint_done", True) else set()
-        self.screen_x = opts.get("screen_x", SCREEN_X)
-        self.screen_y = opts.get("screen_y_below_head", SCREEN_Y_BELOW_HEAD)
-        self.show_count = bool(opts.get("show_count", True))   # task number on the sprite
-        # a clip is (frames, head top row per frame). Yellow states have a second,
-        # tinted clip; it is used only while the background task count is 0 or unknown.
-        self.clips = {}
-        self.clips_yellow = {}
-        for state, frames in loops.items():
-            if not frames:
-                raise SystemExit(f"No frames found for state {state}")
-            self.clips[state] = self._make_clip(frames)
-            if state in self.yellow_states:
-                self.clips_yellow[state] = self._make_clip([yellow_of(f) for f in frames])
-        self.trans_clips = {}
-        self.trans_yellow = {}
-        for (a, b), frames in transitions.items():
-            self.trans_clips[(a, b)] = self._make_clip(frames)
-            if a in self.yellow_states or b in self.yellow_states:
-                self.trans_yellow[(a, b)] = self._make_clip(blend_yellow(frames, a, b))
+        pet = build_pet(initial_pet())
         self.shown = "idle"       # state whose loop is on screen
+        self.state = "idle"
         self.trans = None         # (transition clip, target state) while one plays
         self.trans_index = 0
-        self.w = self.clips["idle"][0][0].width
-        self.h = self.clips["idle"][0][0].height
+        self.pending_pet = None   # {"id", "data"} while a pet change is loading
+        self.w = pet["clips"]["idle"][0][0].width
+        self.h = pet["clips"]["idle"][0][0].height
         total_h = BUBBLE_H + self.h
 
         pos = load_json(POS, None)
@@ -822,9 +891,7 @@ class Rotom:
         self.root.geometry(f"{self.w}x{total_h}+{x}+{y}")
 
         self.canvas = make_surface(self.root, self.w, total_h)
-        for clip in [*self.clips.values(), *self.clips_yellow.values(),
-                     *self.trans_clips.values(), *self.trans_yellow.values()]:
-            self.canvas.prepare(clip[0])
+        self._apply_pet(pet)
         # start with a transparent frame so Rotom never shows before the Poke Ball intro
         self.blank_photo = Image.new("RGBA", (self.w, self.h), (0, 0, 0, 0))
         self.image_item = self.canvas.create_image(0, BUBBLE_H, image=self.blank_photo)
@@ -850,17 +917,14 @@ class Rotom:
         self.root.bind("<ButtonPress-1>", self.on_press)
         self.root.bind("<B1-Motion>", self.on_drag)
         self.root.bind("<ButtonRelease-1>", self.on_release)
-        self.root.bind("<Button-3>", lambda e: self.request_close())
+        self.root.bind("<Button-3>", self.show_menu)     # right-click: pick a pet, or close
         self.root.bind("<Escape>", lambda e: self.request_close())
 
-        # PIL copies of the idle frames, used to compose the Poke Ball animation
-        self.pil_idle = [f.convert("RGBA") for f in loops["idle"]]
-        self.mode = "normal"       # "intro" | "normal" | "outro"
+        self.mode = "normal"       # "intro" | "normal" | "outro" | "swap"
         self.anim_t = 0
         self._anim_running = False
         self.anim_photo = None
 
-        self.state = "idle"
         self.since = time.time()
         self.frame_index = 0
         self.last_key = None      # (session, ts) of the followed session's event already handled
@@ -900,6 +964,60 @@ class Rotom:
 
     def quit(self):
         self.root.destroy()
+
+    # ----- pet choice -----
+    def _apply_pet(self, pet: dict) -> None:
+        """Use a pet built by build_pet (Tk thread)."""
+        self.pet_id = pet["id"]
+        self.frame_ms = pet["frame_ms"]
+        self.yellow_states = pet["yellow_states"]
+        self.screen_x, self.screen_y = pet["screen_x"], pet["screen_y"]
+        self.show_count = pet["show_count"]
+        # a clip is (frames, head top row per frame)
+        self.clips, self.clips_yellow = pet["clips"], pet["clips_yellow"]
+        self.trans_clips, self.trans_yellow = pet["trans_clips"], pet["trans_yellow"]
+        self.pil_idle = pet["pil_idle"]
+        self.canvas.forget()
+        for clip in [*self.clips.values(), *self.clips_yellow.values(),
+                     *self.trans_clips.values(), *self.trans_yellow.values()]:
+            self.canvas.prepare(clip[0])
+        self.trans = None
+        self.shown = self.state if self.state in self.clips else "idle"
+        self.frame_index = 0
+
+    def show_menu(self, event) -> None:
+        """Right-click menu: the pets to choose from, then Close."""
+        menu = tk.Menu(self.root, tearoff=0)
+        self._menu_choice = tk.StringVar(value=self.pet_id)     # kept alive while the menu is open
+        busy = self.mode != "normal" or self.pending_pet is not None
+        for pid, (label, _) in pet_choices().items():
+            menu.add_radiobutton(label=label, value=pid, variable=self._menu_choice,
+                                 state="disabled" if busy else "normal",
+                                 command=lambda p=pid: self.switch_pet(p))
+        menu.add_separator()
+        menu.add_command(label="Cerrar", command=self.request_close)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def switch_pet(self, pet_id: str) -> None:
+        """Change pet: the current one goes into the Poke Ball, the new one comes out."""
+        if pet_id == self.pet_id or self.mode != "normal" or self.pending_pet is not None:
+            return
+        save_json(CHOICE, {"pet": pet_id})
+        job = {"id": pet_id, "data": None}
+        self.pending_pet = job
+
+        def load():
+            try:
+                job["data"] = build_pet(pet_id, (self.w, self.h))
+            except BaseException:
+                log_error(traceback.format_exc())
+                job["data"] = build_pet(BUILTIN, (self.w, self.h))
+
+        threading.Thread(target=load, daemon=True).start()
+        self.start_anim("swap")
 
     # ----- Poke Ball intro and outro -----
     def start_anim(self, mode: str) -> None:
@@ -943,9 +1061,20 @@ class Rotom:
                 self._set_overlays(True)
                 return
             frame = pokeball_frame(self.pil_idle[t % len(self.pil_idle)], **intro_state(t))
-        else:  # outro
+        else:  # outro, or swap (an outro followed by the new pet's intro)
             if t >= OUTRO_FRAMES:
-                self.root.destroy()
+                if self.mode == "outro":
+                    self.root.destroy()
+                    return
+                job = self.pending_pet
+                if job["data"] is None:              # still loading: wait with an empty window
+                    self.root.after(ANIM_MS, self.anim_step)
+                    return
+                self._apply_pet(job["data"])
+                self.pending_pet = None
+                self.mode = "intro"
+                self.anim_t = 0
+                self.root.after(ANIM_MS, self.anim_step)
                 return
             frame = pokeball_frame(self.pil_idle[t % len(self.pil_idle)], **outro_state(t))
 
